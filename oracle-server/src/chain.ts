@@ -132,6 +132,8 @@ async function withRetry<T>(
       return await fn();
     } catch (e) {
       lastErr = e;
+      // A quota/403 answer is not transient for minutes: every retry only burns the daily quota.
+      if (/status 403|quota/i.test(e instanceof Error ? e.message : String(e))) throw e;
       if (attempt === retries) break;
       const backoff = Math.min(capMs, baseMs * 2 ** attempt);
       const wait = backoff / 2 + Math.random() * (backoff / 2); // jitter
@@ -200,7 +202,17 @@ export class HttpChainClient implements ChainClient {
     return Math.floor(Date.now() / 1000);
   }
 
+  private gsCache?: { at: number; v: GlobalState };
+  // 30s cache: many requests in a burst share one algod read (quota saver).
   async getGlobalState(): Promise<GlobalState> {
+    const now = Date.now();
+    if (this.gsCache && now - this.gsCache.at < 30_000) return this.gsCache.v;
+    const v = await this.fetchGlobalState();
+    this.gsCache = { at: now, v };
+    return v;
+  }
+
+  private async fetchGlobalState(): Promise<GlobalState> {
     const app = (await withRetry(
       () => this.algod.getApplicationByID(this.appId).do(),
       'algod.getApplicationByID',

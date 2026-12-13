@@ -43,6 +43,11 @@ export interface StoreLike {
   rateHit(key: string, limit: number, nowSec: number): MaybePromise<{ allowed: boolean; retryAfter: number }>;
   knownSigCids(): MaybePromise<number[]>;
   receiptCount(): MaybePromise<number>;
+  // Durable key/value for small cross-restart state (e.g. the stage scan
+  // watermark+cache): lets a fresh boot resume instead of re-scanning the
+  // whole chain history from genesis — the call storm that gets a node IP banned.
+  kvGet(key: string): MaybePromise<string | null>;
+  kvSet(key: string, value: string): MaybePromise<void>;
   close(): MaybePromise<void>;
 }
 
@@ -79,7 +84,20 @@ export class Store implements StoreLike {
         window_start INTEGER NOT NULL,
         count        INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
     `);
+  }
+
+  kvGet(key: string): string | null {
+    const r = this.db.prepare('SELECT v FROM kv WHERE k = ?').get(key) as { v: string } | undefined;
+    return r ? r.v : null;
+  }
+
+  kvSet(key: string, value: string): void {
+    this.db.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(key, value);
   }
 
   close(): void {

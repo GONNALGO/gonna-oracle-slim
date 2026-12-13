@@ -32,6 +32,10 @@ const SCHEMA = `
     window_start INTEGER NOT NULL,
     count        INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+  );
 `;
 
 export class LibsqlStore implements StoreLike {
@@ -148,5 +152,17 @@ export class LibsqlStore implements StoreLike {
   async receiptCount(): Promise<number> {
     const r = await this.db.execute('SELECT COUNT(*) AS n FROM receipts');
     return Number((r.rows[0] as unknown as { n: number }).n);
+  }
+
+  async kvGet(key: string): Promise<string | null> {
+    const r = await this.db.execute({ sql: 'SELECT v FROM kv WHERE k = ?', args: [key] });
+    return r.rows.length ? String((r.rows[0] as unknown as { v: string }).v) : null;
+  }
+
+  async kvSet(key: string, value: string): Promise<void> {
+    await this.db.execute({
+      sql: 'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v',
+      args: [key, value],
+    });
   }
 }

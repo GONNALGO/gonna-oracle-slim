@@ -183,19 +183,22 @@ export async function bootChecks(cfg: OracleConfig, chain: ChainClient, signer: 
  * free node pool, turning a single 403 into an endless crash-loop.
  */
 async function bootChecksResilient(cfg: OracleConfig, chain: ChainClient, signer: OracleSigner): Promise<void> {
-  const maxAttempts = 8; // ~1-2 min of patience before giving up
-  const capMs = 15000;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  // Never gives up: a free node that is down or over quota recovers on its own,
+  // and the service must recover with it (no crash loop, no manual redeploy).
+  // Quota/403 waits are long so we do not burn the daily allowance.
+  for (let attempt = 1; ; attempt++) {
     try {
       await bootChecks(cfg, chain, signer);
       return;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (msg.includes('boot assert FAILED')) throw e; // real misconfig — fatal
-      if (attempt === maxAttempts) throw e;
-      const wait = Math.min(capMs, 1000 * 2 ** (attempt - 1));
+      const quota = /status 403|status 429|quota/i.test(msg);
+      const wait = quota
+        ? Math.min(15 * 60_000, 60_000 * 2 ** Math.min(attempt - 1, 4)) // 1m,2m,4m,8m,15m…
+        : Math.min(120_000, 5_000 * 2 ** Math.min(attempt - 1, 5));
       console.error(
-        `[oracle] boot: transient upstream error (attempt ${attempt}/${maxAttempts}): ${msg} — waiting ${Math.round(wait)}ms then retrying (NOT exiting)`,
+        `[oracle] boot: transient upstream error (attempt ${attempt}): ${msg} — retry in ${Math.round(wait / 1000)}s (NOT exiting)`,
       );
       await new Promise((r) => setTimeout(r, wait));
     }
@@ -214,6 +217,16 @@ async function main(): Promise<void> {
   const store = await openStore(cfg); // turso when configured, else local SQLite
   // v3 flip: one chain client per served app (primary = cfg.appId). Legacy
   // v2.1 cards keep settling through the same instance.
+  // Bind the port FIRST: Render kills services that never open one. Until the
+  // chain answers, every route returns 503 "booting" and the boot keeps retrying.
+  let current: (req: Request) => Response | Promise<Response> = () =>
+    new Response(JSON.stringify({ ok: false, status: 'booting' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'retry-after': '60' },
+    });
+  serve({ fetch: (req: Request) => current(req), port: cfg.port }, (info) => {
+    console.error(`[oracle] listening (booting) port=${info.port}`);
+  });
   const chains = new Map<number, HttpChainClient>();
   for (const id of cfg.appIds) {
     const ch = new HttpChainClient({
@@ -264,9 +277,8 @@ async function main(): Promise<void> {
     ? new ReplayVerifier({ bundlesDir: cfg.replayBundlesDir, timeoutMs: cfg.replayTimeoutMs })
     : undefined;
   const app = createApp({ cfg, chain, chains, store, signer, replay });
-  serve({ fetch: app.fetch, port: cfg.port }, (info) => {
-    console.log(`[oracle] ready addr=${signer.addr} ${configLogLine(cfg)} listening=${info.port}`);
-  });
+  current = app.fetch;
+  console.log(`[oracle] ready addr=${signer.addr} ${configLogLine(cfg)} listening=${cfg.port}`);
 }
 
 const isMain = process.argv[1] != null && import.meta.url === new URL(`file://${process.argv[1]}`).href;

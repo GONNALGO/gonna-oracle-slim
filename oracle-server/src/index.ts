@@ -42,9 +42,18 @@ export function createApp(deps: AppDeps): Hono {
     }),
   );
 
-  // Uniform error surface: {error} and NEVER a stack trace (SPEC §3.5)
+  // Uniform error surface: {error} and NEVER a stack trace (SPEC §3.5).
+  // The cors() middleware sets Access-Control-Allow-Origin AFTER next(); when a
+  // handler throws, control jumps here and that header is never applied, so the
+  // browser reports a 500 as an opaque CORS/network failure and the real reason
+  // is invisible in the console. Re-apply the header here so 500s are readable.
   app.onError((err, c) => {
     console.error('[oracle] handler error:', err instanceof Error ? err.message : String(err));
+    const origin = c.req.header('origin');
+    if (origin && cfg.corsOrigins.includes(origin)) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Vary', 'Origin');
+    }
     return c.json({ error: 'internal error' }, 500);
   });
 
@@ -165,6 +174,34 @@ export async function bootChecks(cfg: OracleConfig, chain: ChainClient, signer: 
   }
 }
 
+/**
+ * Boot wrapper that survives a flaky/throttled node. A "boot assert FAILED"
+ * is a real misconfiguration (wrong address/treasury/version, no bundles) and
+ * stays fatal. Everything else is a transient upstream error (node 403/429/
+ * timeout): we wait with exponential backoff and retry for a generous budget
+ * instead of exiting — exiting is what let Render restart and re-hammer the
+ * free node pool, turning a single 403 into an endless crash-loop.
+ */
+async function bootChecksResilient(cfg: OracleConfig, chain: ChainClient, signer: OracleSigner): Promise<void> {
+  const maxAttempts = 8; // ~1-2 min of patience before giving up
+  const capMs = 15000;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await bootChecks(cfg, chain, signer);
+      return;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes('boot assert FAILED')) throw e; // real misconfig — fatal
+      if (attempt === maxAttempts) throw e;
+      const wait = Math.min(capMs, 1000 * 2 ** (attempt - 1));
+      console.error(
+        `[oracle] boot: transient upstream error (attempt ${attempt}/${maxAttempts}): ${msg} — waiting ${Math.round(wait)}ms then retrying (NOT exiting)`,
+      );
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const cfg = loadConfig();
   // The mnemonic comes from ORACLE_MNEMONIC_FILE (0600, mounted secret —
@@ -172,6 +209,9 @@ async function main(): Promise<void> {
   // never returned by the API, never written to the DB.
   const mnemonic = resolveMnemonic(cfg);
   const signer = signerFromMnemonic(mnemonic);
+  // Store opened BEFORE the chain clients so each one gets a durable kv-backed
+  // stage cache (resume from watermark instead of re-scanning from genesis).
+  const store = await openStore(cfg); // turso when configured, else local SQLite
   // v3 flip: one chain client per served app (primary = cfg.appId). Legacy
   // v2.1 cards keep settling through the same instance.
   const chains = new Map<number, HttpChainClient>();
@@ -181,12 +221,22 @@ async function main(): Promise<void> {
       indexerUrl: cfg.indexerUrl,
       appId: id,
       treasuryAddr: cfg.treasuryAddr,
+      algodToken: cfg.algodToken,
+      indexerToken: cfg.indexerToken,
+      tokenHeader: cfg.nodeTokenHeader,
+      cacheKV: {
+        get: () => Promise.resolve(store.kvGet(`stagecache:${id}`)),
+        set: (v: string) => Promise.resolve(store.kvSet(`stagecache:${id}`, v)),
+      },
     });
-    await bootChecks(cfg, ch, signer); // throws -> exit 1 below
+    // Resilient boot: a real config mismatch ("boot assert FAILED") is fatal
+    // and exits. A transient upstream error (node 403/429/timeout) must NOT
+    // exit — exiting makes Render restart and re-hammer the node, turning one
+    // hiccup into a permanent crash-loop. We wait and retry in-process instead.
+    await bootChecksResilient(cfg, ch, signer);
     chains.set(id, ch);
   }
   const chain = chains.get(cfg.appId)!;
-  const store = await openStore(cfg); // turso when configured, else local SQLite
   // SEV-2b warnings (M-1): receipts on ephemeral local storage do not survive
   // a redeploy on the free tier. Mainnet should set TURSO_URL/TURSO_AUTH_TOKEN.
   if (!cfg.tursoUrl) {
@@ -223,6 +273,18 @@ const isMain = process.argv[1] != null && import.meta.url === new URL(`file://${
 if (isMain) {
   main().catch((err) => {
     console.error('[oracle] fatal:', err instanceof Error ? err.message : String(err));
+    // TEMP DIAGNOSTIC (403 hunt): full stack + any status/body the error carries.
+    try {
+      const e = err as { stack?: unknown; status?: unknown; response?: { status?: unknown; headers?: unknown; body?: unknown; text?: unknown } };
+      console.error('[oracle-diag] fatal-stack:', String(e?.stack ?? '').slice(0, 1200));
+      console.error(
+        '[oracle-diag] fatal-status:', String(e?.status ?? e?.response?.status ?? '?'),
+        'headers=', JSON.stringify(e?.response?.headers ?? null)?.slice(0, 600),
+        'body=', String(e?.response?.body ?? e?.response?.text ?? '').slice(0, 400),
+      );
+    } catch {
+      /* diagnostic must never break exit */
+    }
     process.exit(1);
   });
 }

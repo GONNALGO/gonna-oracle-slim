@@ -19,6 +19,12 @@ export interface OracleConfig {
   treasuryAddr: string;
   algodUrl: string;
   indexerUrl: string;
+  // Optional API token for the node provider (Nodely/Algonode paid tier).
+  // Empty => keyless free tier (unchanged). Sent as a request header so a
+  // backend can leave the rate-limited free pool without a code change.
+  algodToken: string; // ALGOD_TOKEN (default '')
+  indexerToken: string; // INDEXER_TOKEN (default = ALGOD_TOKEN)
+  nodeTokenHeader: string; // ALGOD_TOKEN_HEADER (default 'X-Algo-API-Token')
   oracleMnemonicFile?: string; // ORACLE_MNEMONIC_FILE — preferred source
   oracleMnemonic?: string; // ORACLE_MNEMONIC — fallback source (never logged)
   port: number;
@@ -177,6 +183,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): OracleConfig {
     treasuryAddr: req(env, 'TREASURY_ADDR'),
     algodUrl: (env['ALGOD_URL'] ?? DEFAULT_ALGOD[networkRaw] ?? '').trim(),
     indexerUrl: (env['INDEXER_URL'] ?? DEFAULT_INDEXER[networkRaw] ?? '').trim(),
+    algodToken: (env['ALGOD_TOKEN'] ?? '').trim(),
+    indexerToken: (env['INDEXER_TOKEN'] ?? env['ALGOD_TOKEN'] ?? '').trim(),
+    nodeTokenHeader: (env['ALGOD_TOKEN_HEADER'] ?? 'X-Algo-API-Token').trim(),
     ...mnemonicSource(env),
     port: intEnv(env, 'PORT', 8787),
     corsOrigins: cors,
